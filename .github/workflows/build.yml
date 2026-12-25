@@ -1,1 +1,243 @@
+name: Gerar APK
+on: [push, workflow_dispatch]
 
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Criar projeto
+        run: |
+          mkdir -p app/src/main/java/com/bot/efb app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+          android {
+            namespace 'com.bot.efb'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.bot.efb'
+              minSdk 30
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'com.google.mlkit:text-recognition:16.0.1' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Bot eFootball">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BotService" android:exported="false"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter>
+                  <action android:name="android.accessibilityservice.AccessibilityService"/>
+                </intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/bot"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/bot.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"/>
+          EOF
+
+          cat > app/src/main/java/com/bot/efb/MainActivity.kt <<'EOF'
+          package com.bot.efb
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+
+          class MainActivity : Activity() {
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  val b = Button(this)
+                  b.text = "Ativar o bot na Acessibilidade"
+                  b.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  setContentView(b)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/bot/efb/BotService.kt <<'EOF'
+          package com.bot.efb
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.*
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.Text
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import java.text.Normalizer
+
+          class BotService : AccessibilityService() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private var ligado = false
+              private var botao: Button? = null
+
+              // Textos que o bot pode tocar (linha inteira, sem acento)
+              private val alvos = setOf("a partida", "proximo", "ok", "coletar",
+                  "receber", "avancar", "continuar", "fechar")
+              // Se aparecer qualquer um destes, o bot para
+              private val perigo = listOf("comprar", "compra")
+
+              private val ciclo = object : Runnable {
+                  override fun run() {
+                      if (ligado) olhar()
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  val b = Button(this)
+                  b.text = "▶"
+                  val p = WindowManager.LayoutParams(150, 130,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT)
+                  p.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  b.setOnClickListener { if (ligado) parar() else iniciar() }
+                  getSystemService(WindowManager::class.java).addView(b, p)
+                  botao = b
+              }
+
+              private fun iniciar() {
+                  ligado = true
+                  botao?.text = "■"
+                  handler.post(ciclo)
+              }
+
+              private fun parar() {
+                  ligado = false
+                  botao?.text = "▶"
+                  handler.removeCallbacks(ciclo)
+              }
+
+              private fun proximo() {
+                  handler.removeCallbacks(ciclo)
+                  if (ligado) handler.postDelayed(ciclo, 3000)
+              }
+
+              private fun olhar() {
+                  takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                      override fun onSuccess(r: ScreenshotResult) {
+                          val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                          val img = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                          r.hardwareBuffer.close()
+                          if (img == null || img.width < img.height || !ligado) { proximo(); return }
+                          if (emPartida(img)) {
+                              if (!roboLigado(img)) tocar(img.width * 0.759f, img.height * 0.059f)
+                              proximo()
+                          } else {
+                              ocr.process(InputImage.fromBitmap(img, 0))
+                                  .addOnSuccessListener { agir(it) }
+                                  .addOnCompleteListener { proximo() }
+                          }
+                      }
+                      override fun onFailure(code: Int) { proximo() }
+                  })
+              }
+
+              private fun claro(img: Bitmap, x: Float, y: Float): Boolean {
+                  val c = img.getPixel((img.width * x).toInt(), (img.height * y).toInt())
+                  return Color.red(c) > 180 && Color.green(c) > 180 && Color.blue(c) > 180
+              }
+
+              // Os fundos claros dos botoes do robo e de pausa
+              private fun emPartida(img: Bitmap) =
+                  claro(img, 0.736f, 0.059f) && claro(img, 0.881f, 0.059f)
+
+              // Robo ligado = circulo verde
+              private fun roboLigado(img: Bitmap): Boolean {
+                  val cx = (img.width * 0.759f).toInt()
+                  val cy = (img.height * 0.059f).toInt()
+                  val raio = (img.width * 0.011f).toInt()
+                  var verdes = 0
+                  var total = 0
+                  for (x in cx - raio..cx + raio step 3) for (y in cy - raio..cy + raio step 3) {
+                      val c = img.getPixel(x, y)
+                      total++
+                      if (Color.green(c) > 140 && Color.red(c) < 120 && Color.blue(c) < 140) verdes++
+                  }
+                  return verdes > total / 4
+              }
+
+              private fun limpar(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
+                  .replace(Regex("[^a-z ]"), "").trim()
+
+              private fun agir(texto: Text) {
+                  val tudo = limpar(texto.text.replace("\n", " ")).split(" ")
+                  if (tudo.any { it in perigo }) { parar(); return }
+                  val alvo = texto.textBlocks.flatMap { it.lines }
+                      .filter { limpar(it.text) in alvos }
+                      .mapNotNull { it.boundingBox }
+                      .maxByOrNull { it.bottom * 10000 + it.right }
+                  if (alvo != null && ligado) tocar(alvo.exactCenterX(), alvo.exactCenterY())
+              }
+
+              private fun tocar(x: Float, y: Float) {
+                  val caminho = Path().apply { moveTo(x, y) }
+                  dispatchGesture(GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(caminho, 0, 80))
+                      .build(), null, null)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() { parar() }
+          }
+          EOF
+
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot-efootball
+          path: app/build/outputs/apk/debug/app-debug.apk
